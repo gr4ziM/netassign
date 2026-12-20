@@ -731,12 +731,70 @@ def check_lockout(state, origin):
                 "refused: %s would block your own connection (%s -> %s:%d on %s)" % (sid, client, server, port, arrival))
 
 
+# DSM on Linux 5.x models (e.g. SA6400, kernel 5.10) loads the netfilter
+# modules only while the DSM firewall is enabled; on older models they
+# are always present. NetAssign is independent of the DSM firewall, so
+# it loads what its chain needs itself, from DSM's own module directory,
+# in dependency order. Missing files are skipped (built in, or a
+# dependency the kernel does not need).
+IPTABLES_MODULES = (
+    "x_tables", "ip_tables", "iptable_filter",
+    "nf_defrag_ipv4", "nf_defrag_ipv6", "libcrc32c", "nf_conntrack",
+    "xt_conntrack", "xt_state", "xt_multiport", "xt_tcpudp",
+)
+MODULE_DIR = Path("/lib/modules")
+SYS_MODULE = Path("/sys/module")
+
+
+# Chain lookups use `iptables -S` (whole table) and `iptables -S <own
+# chain>`: DSM's patched legacy iptables 1.8.3 (seen on DSM 7.4.1-90080,
+# SA6400) answers any lookup of a built-in chain by name (`-S INPUT`,
+# `-L INPUT`, also with `-t filter`) with "No chain/target/match by that
+# name", although `iptables -S` lists the chain. Inserting into INPUT
+# works; DSM moves the jump into DEFAULT_INPUT (see jump_chains()).
+def iptables_ready():
+    return run(["iptables", "-S"])["exit_code"] == 0
+
+
+def chain_exists(name):
+    return run(["iptables", "-S", name])["exit_code"] == 0
+
+
+def ensure_iptables():
+    """Make sure the iptables filter table and the matches the chain uses
+    are available; load DSM's modules if they are not. Returns the steps."""
+    if iptables_ready():
+        return []
+    steps = []
+    for name in IPTABLES_MODULES:
+        if (SYS_MODULE / name).exists():
+            continue                                 # loaded or built in
+        ko = MODULE_DIR / ("%s.ko" % name)
+        if not ko.is_file():
+            continue
+        steps.append(run(["insmod", str(ko)]))
+    if not iptables_ready():
+        failed = ", ".join(" ".join(s["argv"][1:]) for s in steps if s["exit_code"] != 0) or "none"
+        raise RuntimeError("the iptables filter table is not available (failed module loads: %s)" % failed)
+    log("loaded netfilter modules: %s" % ", ".join(Path(s["argv"][1]).stem for s in steps if s["exit_code"] == 0))
+    return steps
+
+
+PROBE_CHAIN = CHAIN + "_PROBE"
+
+
 def established_match():
-    """conntrack where available, the older state match otherwise."""
-    for match in (["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED"], ["-m", "state", "--state", "ESTABLISHED,RELATED"]):
-        probe = run(["iptables", "-C", "INPUT"] + match + ["-j", "RETURN"])
-        if "No chain/target/match" not in probe["stderr"] and "Couldn't load match" not in probe["stderr"]:
-            return match
+    """conntrack where available, the older state match otherwise.
+    Each candidate is tried by appending it to a scratch chain, so any
+    failure (missing match, missing module, no filter table) counts."""
+    run(["iptables", "-N", PROBE_CHAIN])             # may already exist
+    try:
+        for match in (["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED"], ["-m", "state", "--state", "ESTABLISHED,RELATED"]):
+            if run(["iptables", "-A", PROBE_CHAIN] + match + ["-j", "RETURN"])["exit_code"] == 0:
+                return match
+    finally:
+        run(["iptables", "-F", PROBE_CHAIN])
+        run(["iptables", "-X", PROBE_CHAIN])
     raise RuntimeError("neither the conntrack nor the state iptables match is available")
 
 
@@ -761,12 +819,13 @@ def fw_apply(state):
     if not state["firewall"]:
         for chain in jump_chains():
             steps.append(run(["iptables", "-D", chain, "-j", CHAIN]))
-        if run(["iptables", "-n", "-L", CHAIN])["exit_code"] == 0:
+        if chain_exists(CHAIN):
             steps.append(run(["iptables", "-F", CHAIN]))
             steps.append(run(["iptables", "-X", CHAIN]))
         _fw_fingerprint = None
         return steps
-    if run(["iptables", "-n", "-L", CHAIN])["exit_code"] != 0:
+    steps += ensure_iptables()
+    if not chain_exists(CHAIN):
         steps.append(must(run(["iptables", "-N", CHAIN])))
     steps.append(must(run(["iptables", "-F", CHAIN])))
     try:
