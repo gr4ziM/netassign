@@ -33,7 +33,7 @@ BIN_DIR = ROOT / "src" / "bin"
 PKG_DIR = ROOT / "package"
 DIST = ROOT / "dist"
 
-DEFAULT_VERSION = "1.0.0-0014"
+DEFAULT_VERSION = "1.0.1-0016"
 APP_ICON_SIZES = (16, 24, 32, 48, 64, 72, 256)
 LIFECYCLE_HOOKS = ("preinst", "postinst", "preuninst", "postuninst", "preupgrade", "postupgrade")
 # DSM loads files from a package's UI root into the whole DSM desktop
